@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>FPL Analyzer</title>
+<style>
+  body {
+    font-family: sans-serif;
+    padding: 20px;
+    margin: 0;
+    box-sizing: border-box;
+  }
+
+  h2 {
+    font-size: 1.5em;
+    margin-bottom: 10px;
+  }
+
+  label {
+    display: block;
+    margin-bottom: 10px;
+    font-size: 1em;
+  }
+
+  select, input[type="checkbox"] {
+    font-size: 1em;
+    margin-right: 10px;
+  }
+
+  #list {
+    overflow-x: auto;
+    margin-top: 20px;
+  }
+
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    min-width: 600px; /* ensures scrollability on small screens */
+  }
+
+  th, td {
+    padding: 6px;
+    text-align: center;
+    border: 1px solid #ccc;
+    font-size: 0.9em;
+  }
+
+  @media (max-width: 600px) {
+    body {
+      padding: 10px;
+    }
+
+    h2 {
+      font-size: 1.2em;
+    }
+
+    label {
+      font-size: 0.95em;
+    }
+
+    th, td {
+      font-size: 0.8em;
+      padding: 4px;
+    }
+
+    select, input[type="checkbox"] {
+      font-size: 0.9em;
+    }
+  }
+</style>
+</head>
+<body>
+  <h2>FPL Analyzer</h2>
+<div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center;">
+  <label>
+    Filter by Position:
+    <select id="positionFilter">
+      <option value="ALL">ALL</option>
+      <option value="GK">GK</option>
+      <option value="DEF">DEF</option>
+      <option value="MID">MID</option>
+      <option value="FWD">FWD</option>
+    </select>
+  </label>
+  <label>
+    <input type="checkbox" id="ownedOnlyToggle" />
+    Show only my players
+  </label>
+</div>
+  <div id="list">Loading...</div>
+
+  <script>
+    const myEntryId = 39938;
+    const leagueId = 1352225;
+    let allPlayers = [], dreamTeamIds = [];
+	let currentSort = { key: null, asc: true };
+
+function setupSortHandlers() {
+  document.querySelectorAll("th[data-sort-key]").forEach(th => {
+    th.style.cursor = "pointer";
+    th.onclick = () => {
+      const key = th.dataset.sortKey;
+      const asc = currentSort.key === key ? !currentSort.asc : true;
+      currentSort = { key, asc };
+
+      allPlayers.sort((a, b) => {
+        const valA = a[key];
+        const valB = b[key];
+
+        if (typeof valA === "string") {
+          return asc ? valA.localeCompare(valB) : valB.localeCompare(valA);
+        }
+
+        return asc ? valA - valB : valB - valA;
+      });
+
+      render(allPlayers, dreamTeamIds);
+      setupSortHandlers(); // Rebind after re-render
+    };
+  });
+}
+
+    const redToGreen = (v, min, max, invert = false) => {
+      const pct = (v - min) / (max - min);
+      const val = invert ? 1 - pct : pct;
+      const r = Math.round(255 * (1 - val));
+      const g = Math.round(255 * val);
+      return `rgb(${r},${g},0)`;
+    };
+
+    const getMedian = arr => {
+      const sorted = [...arr].sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    };
+
+    const calculateStdDev = arr => {
+      const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
+      const variance = arr.reduce((sum, val) => sum + (val - mean) ** 2, 0) / arr.length;
+      return Math.sqrt(variance);
+    };
+
+    async function getFPLData() {
+      const res = await fetch("https://fantasy.premierleague.com/api/bootstrap-static/");
+      const data = await res.json();
+      return data.elements;
+    }
+	
+	async function suggestTransfers(allPlayers, entryId) {
+  // Fetch live budget from FPL API
+  const res = await fetch(`https://fantasy.premierleague.com/api/entry/${entryId}/`);
+  const data = await res.json();
+  const remainingBudget = data.last_deadline_bank / 10; // tenths of £m
+
+  const ownedPlayers = allPlayers.filter(p => p.owned);
+  const suggestions = [];
+
+  for (const current of ownedPlayers) {
+    const maxAffordable = current.price + remainingBudget;
+
+    const candidates = allPlayers.filter(p =>
+      p.position === current.position &&
+      !p.owned &&
+      p.price <= maxAffordable &&
+      p.valueScore > current.valueScore
+    );
+
+    if (candidates.length === 0) continue;
+
+    const best = candidates.reduce((a, b) => a.valueScore > b.valueScore ? a : b);
+
+    suggestions.push({
+      from: current.name,
+      fromPrice: current.price,
+      to: best.name,
+      toPrice: best.price,
+      gain: (best.valueScore - current.valueScore).toFixed(2),
+      notes: `+${(current.price - best.price).toFixed(1)}m saved`
+    });
+  }
+suggestions.sort((a, b) => parseFloat(b.gain) - parseFloat(a.gain));
+  return suggestions;
+}
+
+    async function getPlayerHistory(id) {
+      const res = await fetch(`https://fantasy.premierleague.com/api/element-summary/${id}/`);
+      const data = await res.json();
+      return data.history;
+    }
+
+async function getAllHistories(players) {
+  const entries = await Promise.all(players.map(async p => {
+    const rawHistory = await getPlayerHistory(p.id); // assumes this returns gw-level data
+const history = rawHistory.map(gw => ({
+  gw: gw.round,
+  minutes: gw.minutes,
+  total_points: gw.total_points,
+  goals: gw.goals_scored || 0,
+  assists: gw.assists || 0,
+  xG: parseFloat(gw.expected_goals) || 0,
+  xA: parseFloat(gw.expected_assists) || 0,
+  xGC: parseFloat(gw.expected_goals_conceded) || 0,
+  goals_conceded: gw.goals_conceded || 0
+}));
+
+
+    return { id: p.id, history };
+  }));
+  return Object.fromEntries(entries.map(e => [e.id, e.history]));
+}
+
+    async function getCurrentPicks() {
+  const res = await fetch("https://fantasy.premierleague.com/api/bootstrap-static/");
+  const data = await res.json();
+  const currentGw = data.events.find(e => e.is_current)?.id || 1;
+
+  const picksRes = await fetch(`https://fantasy.premierleague.com/api/entry/${myEntryId}/event/${currentGw}/picks/`);
+  const picksData = await picksRes.json();
+  return picksData.picks.map(p => p.element);
+}
+
+    async function getDreamTeamIds() {
+      const res = await fetch("https://fantasy.premierleague.com/api/dream-team/");
+      const data = await res.json();
+      return data.team.map(p => p.element);
+    }
+
+	async function getUpcomingFixtures() {
+	  const res = await fetch("https://fantasy.premierleague.com/api/fixtures/");
+	  const fixtures = await res.json();
+	  const upcoming = fixtures.filter(f => !f.finished);
+
+	  const teamFixtures = {};
+
+	  for (const f of upcoming) {
+		const gw = f.event;
+		const home = f.team_h;
+		const away = f.team_a;
+
+		if (!teamFixtures[home]) teamFixtures[home] = [];
+		if (!teamFixtures[away]) teamFixtures[away] = [];
+
+		teamFixtures[home].push({
+		  gw,
+		  opponent: away,
+		  home: true,
+		  difficulty: f.team_h_difficulty
+		});
+
+		teamFixtures[away].push({
+		  gw,
+		  opponent: home,
+		  home: false,
+		  difficulty: f.team_a_difficulty
+		});
+	  }
+
+	  return teamFixtures;
+	}
+
+	async function getGlobalAverageScores() {
+  const res = await fetch("https://fantasy.premierleague.com/api/bootstrap-static/");
+  const data = await res.json();
+  const currentGw = data.events.find(e => e.is_current)?.id || 1;
+
+  const recentGws = data.events
+    .filter(e => e.id <= currentGw)
+    .slice(-3); // last 3 GWs
+
+  const globalAvg = recentGws.map(e => e.average_entry_score);
+  const globalAvgScore = globalAvg.reduce((sum, val) => sum + val, 0) / globalAvg.length;
+
+  return { currentGw, globalAvgScore };
+}
+
+
+	async function getMinileagueEntryRanks() {
+  const standingsRes = await fetch(`https://fantasy.premierleague.com/api/leagues-classic/${leagueId}/standings/`);
+  const standingsData = await standingsRes.json();
+  const entries = standingsData.standings.results;
+
+  const { currentGw, globalAvgScore } = await getGlobalAverageScores();
+  const activeEntries = [];
+
+  for (const team of entries) {
+    if (team.entry === myEntryId) continue;
+
+    try {
+      const historyRes = await fetch(`https://fantasy.premierleague.com/api/entry/${team.entry}/history/`);
+      const historyData = await historyRes.json();
+      const recent = historyData.current.slice(-3);
+      const avgPoints = recent.reduce((sum, gw) => sum + gw.points, 0) / recent.length;
+
+      const transferRes = await fetch(`https://fantasy.premierleague.com/api/entry/${team.entry}/transfers/`);
+      const transfers = await transferRes.json();
+      const recentTransfers = transfers.filter(t => t.event >= currentGw - 2);
+
+      const isGhost = avgPoints < globalAvgScore && recentTransfers.length === 0;
+
+      if (isGhost) {
+        console.log(`🧟 Ghost team excluded: Entry ${team.entry}, Rank ${team.rank}, Avg Points ${avgPoints.toFixed(1)} < Global Avg ${globalAvgScore.toFixed(1)}`);
+      } else {
+        activeEntries.push({ entry: team.entry, rank: team.rank });
+      }
+    } catch (err) {
+      console.warn(`⚠️ Failed to evaluate ghost status for entry ${team.entry}:`, err);
+    }
+  }
+
+  return activeEntries;
+}
+
+    async function getMinileagueOwnership(entryRanks) {
+      const ownershipScores = {};
+      let totalWeight = 0;
+      for (const { entry, rank } of entryRanks) {
+        const weight = 1 - ((rank - 1) / entryRanks.length);
+        totalWeight += weight;
+        try {
+          const entryRes = await fetch(`https://fantasy.premierleague.com/api/entry/${entry}/`);
+          const entryData = await entryRes.json();
+          const gw = entryData.current_event;
+          const picksRes = await fetch(`https://fantasy.premierleague.com/api/entry/${entry}/event/${gw}/picks/`);
+          const picksData = await picksRes.json();
+          for (const pick of picksData.picks) {
+            ownershipScores[pick.element] = (ownershipScores[pick.element] || 0) + weight;
+          }
+        } catch (err) {
+          console.warn(`Failed to fetch picks for entry ${entry}`);
+        }
+      }
+      return { ownershipScores, totalWeight };
+    }
+
+	async function enrichPlayers(rawPlayers, fixtureList, ownershipScores, totalWeight, histories, minPoints, maxPoints) {
+      const ownedIds = await getCurrentPicks();
+      const teamRes = await fetch("https://fantasy.premierleague.com/api/bootstrap-static/");
+      const teamData = await teamRes.json();
+      const teams = teamData.teams;
+      const teamMap = Object.fromEntries(teams.map(t => [t.id, t.short_name]));
+	
+	
+	
+      return rawPlayers.filter(p => p.total_points > 0).map(p => {
+        const history = histories[p.id] || [];
+        if (history.length === 0) return null;
+
+        const recentGames = history.slice(-8).reverse();
+		const formDecayFactor = 0.8;
+		const fixtureDecayFactor = 0.8;
+		const formWeights = recentGames.map((_, i) => Math.pow(formDecayFactor, i));
+const totalFormWeight = formWeights.reduce((a, b) => a + b, 0);
+const formScore = recentGames.reduce(
+  (sum, gw, i) => sum + gw.total_points * formWeights[i],
+  0
+) / totalFormWeight;
+        const teamFixtures = fixtureList[p.team] || [];
+const sortedFixtures = [...teamFixtures].sort((a, b) => a.gw - b.gw);
+const nextFixture = sortedFixtures[0]; // ✅ Safely extract next fixture
+        const nextEight = teamFixtures.sort((a, b) => a.gw - b.gw).slice(0, 8);
+        const fixtureTooltip = nextEight.map(f => {
+          const name = teamMap[f.opponent] || "UNK";
+          return f.home ? name.toUpperCase() : name.toLowerCase();
+        }).join(", ");
+        const totalMinutes = history.reduce((sum, gw) => sum + gw.minutes, 0);
+        const points = history.map(gw => gw.total_points);
+		
+        const stdDev = calculateStdDev(points);
+		const volatilityConfidence = Math.min(1, totalMinutes / 720); // 8 full matches
+		const rawVolatility = Math.log2(Math.max(stdDev, 1.5) + 1.0);
+		const dampenedStdDev = rawVolatility / (volatilityConfidence + 0.1); // avoid divide-by-zero
+        const price = p.now_cost / 10;
+        const team = teamMap[p.team] || "UNK";
+		const fixtureWeights = nextEight.map((_, i) => Math.pow(fixtureDecayFactor, i));
+const totalFixtureWeight = fixtureWeights.reduce((a, b) => a + b, 0);
+
+const fixtureScore = nextEight.reduce(
+  (sum, f, i) => sum + f.difficulty * fixtureWeights[i],
+  0
+) / totalFixtureWeight;
+
+        const fixtureFactor = Math.sqrt(fixtureScore);
+		
+		const logPrice = Math.log2(price + 1.0);
+		const position = ["GK", "DEF", "MID", "FWD"][p.element_type - 1];
+		const positionMultipliers = {
+  GK: 1.0,
+  DEF: 1.0,
+  MID: 1.2,
+  FWD: 1.3
+};
+const scaledPrice = logPrice * positionMultipliers[position];
+
+const xGScore = recentGames.reduce((sum, gw, i) => sum + gw.xG * formWeights[i], 0) / totalFormWeight;
+const xAScore = recentGames.reduce((sum, gw, i) => sum + gw.xA * formWeights[i], 0) / totalFormWeight;
+const weightedGoals = recentGames.reduce((sum, gw, i) => sum + gw.goals * formWeights[i], 0) / totalFormWeight;
+const weightedAssists = recentGames.reduce((sum, gw, i) => sum + gw.assists * formWeights[i], 0) / totalFormWeight;
+const xGDelta = weightedGoals - xGScore;
+const xADelta = weightedAssists - xAScore;
+const goalWeight = p.element_type === 2 ? 5 : 4;
+const assistWeight = 3;
+const attackingDelta = xGDelta * goalWeight + xADelta * assistWeight;
+
+const xGCScore = recentGames.reduce((sum, gw, i) => sum + gw.xGC * formWeights[i], 0) / totalFormWeight;
+const weightedGC = recentGames.reduce((sum, gw, i) => sum + (gw.goals_conceded ?? 0) * formWeights[i], 0) / totalFormWeight;
+const weightedXGC = recentGames.reduce((sum, gw, i) => sum + (gw.xGC ?? 0) * formWeights[i], 0) / totalFormWeight;
+const defensiveDelta = weightedXGC - weightedGC;
+
+const normPoints = (p.total_points - minPoints) / (maxPoints - minPoints || 1);
+const minutesPenalty = 1 / Math.pow(totalMinutes + 1, 0.25);
+
+const valueScore = (Math.pow(normPoints, 1) + Math.pow(formScore, 1.2)) / (
+  scaledPrice * dampenedStdDev * minutesPenalty * fixtureFactor
+);
+
+        const weightedOwned = ownershipScores[p.id] || 0;
+        const weightedOwnership = (weightedOwned / totalWeight) * 100;
+		
+		const captaincyScore =
+  (formScore * 1) 
+  - (dampenedStdDev * 1) 
+  - ((nextFixture?.difficulty || 5) * 1) 
+  + (weightedOwnership * 0.01);
+
+        return {
+          id: p.id,
+          name: p.web_name,
+          team,
+          position: ["GK", "DEF", "MID", "FWD"][p.element_type - 1],
+          price,
+		  scaledPrice,
+          totalPoints: p.total_points,
+          stdDev: dampenedStdDev,
+          minutes: totalMinutes,
+          formScore,
+          fixtureScore,
+          fixtureTooltip,
+          valueScore,
+          minileagueOwnership: weightedOwnership,
+          owned: ownedIds.includes(p.id),
+		  nextFixture,
+		captaincyScore,
+		 xGScore,
+  xAScore,
+  xGCScore,
+  attackingDelta,
+  defensiveDelta
+        };
+      }).filter(Boolean).sort((a, b) => b.valueScore - a.valueScore);
+    }
+
+    function render(players, dreamTeamIds = []) {
+  const list = document.getElementById("list");
+  const selected = document.getElementById("positionFilter").value;
+  const ownedOnly = document.getElementById("ownedOnlyToggle")?.checked;
+
+  let filtered = players.filter(p => {
+    const matchPos = selected === "ALL" || p.position === selected;
+    const matchOwned = !ownedOnly || p.owned;
+    return matchPos && matchOwned;
+  });
+
+  const getStats = key => {
+    const values = filtered.map(p => p[key]);
+    return [Math.min(...values), Math.max(...values), getMedian(values)];
+  };
+
+      const [minPrice, maxPrice] = getStats("price");
+      const [minPoints, maxPoints] = getStats("totalPoints");
+      const [minStdDev, maxStdDev] = getStats("stdDev");
+	  const [minValue, maxValue, medianValue] = getStats("valueScore");
+      const [minMinutes, maxMinutes] = getStats("minutes");
+      const [minForm, maxForm] = getStats("formScore");
+      const [minFixture, maxFixture] = getStats("fixtureScore");
+      const [minMini, maxMini] = getStats("minileagueOwnership");
+
+      //filtered = filtered.filter(p => p.owned || p.valueScore >= medianValue);
+
+      let html = `
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th data-sort-key="team">Team</th>
+              <th>Pos</th>
+              <th data-sort-key="price">£</th>
+              <th data-sort-key="minileagueOwnership">Mini %</th>
+              <th data-sort-key="totalPoints">Pts</th>
+              <th data-sort-key="stdDev">Vol</th>
+              <th data-sort-key="minutes">Min</th>
+              <th data-sort-key="formScore">Form</th>
+			  <th data-sort-key="attackingDelta">Att. Delta</th>
+			  <th data-sort-key="defensiveDelta">Def. Delta</th>
+              <th data-sort-key="fixtureScore">Fixtures</th>
+              <th data-sort-key="valueScore">Rating</th>
+            </tr>
+          </thead>
+          <tbody>
+      `;
+
+      filtered.forEach(p => {
+	  
+const star = dreamTeamIds.includes(p.id) ? ' ⭐' : '';
+const sword = p.valueScore >= 0.5 && p.minileagueOwnership <= 66 ? ' 🗡️' : '';
+const shield = p.valueScore >= 0.5 && p.minileagueOwnership >= 33 ? ' 🛡️' : '';
+const tags = `${star}${sword}${shield}`;        
+		html += `
+          <tr style="${p.owned ? 'font-weight:bold;background:#e0ffe0' : ''}">
+			<td>${p.name}${tags}</td>
+            <td>${p.team}</td>
+            <td>${p.position}</td>
+            <td style="background:${redToGreen(p.price, minPrice, maxPrice, true)}" title="${p.scaledPrice.toFixed(1)}">${p.price.toFixed(1)}</td>
+            <td style="background:${redToGreen(p.minileagueOwnership, minMini, maxMini, false)}">${p.minileagueOwnership.toFixed(1)}%</td>
+            <td style="background:${redToGreen(p.totalPoints, minPoints, maxPoints, false)}">${p.totalPoints}</td>
+            <td style="background:${redToGreen(p.stdDev, minStdDev, maxStdDev, true)}">${p.stdDev.toFixed(2)}</td>
+            <td style="background:${redToGreen(p.minutes, minMinutes, maxMinutes, false)}">${p.minutes}</td>
+            <td style="background:${redToGreen(p.formScore, minForm, maxForm, false)}">${p.formScore.toFixed(2)}</td>
+			<td style="background:${redToGreen(p.attackingDelta, -4, 4, true)}">${p.attackingDelta?.toFixed(2)}</td>			
+			<td style="background:${redToGreen(p.defensiveDelta, -4, 4, true)}">${p.defensiveDelta?.toFixed(2)}</td>
+            <td style="background:${redToGreen(p.fixtureScore, minFixture, maxFixture, true)}" title="${p.fixtureTooltip}">${p.fixtureScore.toFixed(2)}</td>
+            <td style="background:${redToGreen(p.valueScore, minValue, maxValue, false)}">${p.valueScore.toFixed(2)}</td>
+          </tr>
+        `;
+      });
+
+      html += `</tbody></table>`;
+      list.innerHTML = html;
+	  
+	  setupSortHandlers();
+    }
+
+    document.getElementById('positionFilter').addEventListener('change', () => {
+      render(allPlayers, dreamTeamIds);
+    });
+
+document.getElementById('ownedOnlyToggle').addEventListener('change', () => {
+  render(allPlayers, dreamTeamIds);
+});
+
+    async function run() {
+  const rawPlayers = await getFPLData();
+  const fixtureList = await getUpcomingFixtures();
+  const entryRanks = await getMinileagueEntryRanks();
+  const { ownershipScores, totalWeight } = await getMinileagueOwnership(entryRanks);
+  const histories = await getAllHistories(rawPlayers);
+  dreamTeamIds = await getDreamTeamIds();
+  const allPoints = rawPlayers.map(p => p.total_points ?? 0);
+const minPoints = Math.min(...allPoints);
+const maxPoints = Math.max(...allPoints);
+
+  // Enrich players
+  allPlayers = await enrichPlayers(
+  rawPlayers,
+  fixtureList,
+  ownershipScores,
+  totalWeight,
+  histories,
+  minPoints,
+  maxPoints
+);
+
+  // ✅ Normalize minileagueOwnership
+  for (const p of allPlayers) {
+    const rawScore = ownershipScores[p.id] || 0;
+    const percent = (rawScore / totalWeight) * 100;
+    p.minileagueOwnership = Math.max(0, Math.min(100, percent));
+  }
+
+
+
+// 🔧 Normalize valueScore globally to range [0, 1]
+const rawScores = allPlayers.map(p => p.valueScore ?? 0);
+const minScore = Math.min(...rawScores);
+const maxScore = Math.max(...rawScores);
+
+for (const p of allPlayers) {
+  const raw = p.valueScore ?? 0;
+  p.valueScore = (raw - minScore) / (maxScore - minScore || 1);
+}
+
+  render(allPlayers, dreamTeamIds);
+
+  const transfers = await suggestTransfers(allPlayers, myEntryId);
+  console.table(transfers);
+  
+  const topCaptaincyCandidates = allPlayers
+  .filter(p => p.minutes > 0)
+  .sort((a, b) => b.captaincyScore - a.captaincyScore)
+  .slice(0, 10);
+
+console.table(topCaptaincyCandidates.map(p => ({
+  name: p.name,
+  team: p.team,
+  form: p.formScore,
+  volatility: p.stdDev,
+  difficulty: p.nextFixture?.difficulty,
+  ownership: p.minileagueOwnership,
+  score: p.captaincyScore.toFixed(2)
+})));
+  
+}
+
+    run().catch(err => {
+      console.error("Error:", err);
+      document.getElementById("list").innerHTML = `<p>Failed to load data.</p>`;
+    });
+  </script>
+</body>
+</html>
